@@ -17,8 +17,9 @@ Two rules the layout obeys:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from dataclasses import dataclass, field
+from collections.abc import Mapping
+from typing import Any, List, Optional, Tuple
 
 from freemicro.renderers.base import GLYPH, PALETTE
 from freemicro.state.engine import AgentState
@@ -37,6 +38,10 @@ ACTIONS = (
     "start_bridge",
     "restart_daemon",
     "restart_menubar",
+    "apply_setting",
+    "open_config_window",
+    "toggle_login",
+    "show_log",
     "quit",
 )
 
@@ -119,6 +124,12 @@ class Snapshot:
     web_ui: bool = False
     config_path: str = ""
 
+    #: Running as FreeMicro.app, which owns the pad service itself. Adds the
+    #: app-only rows (Open at Login, Show Log) and the native config window.
+    app_mode: bool = False
+    #: Is the app's login item installed? ``None`` outside the app.
+    login_item: bool | None = None
+
 
 @dataclass(frozen=True)
 class MenuItem:
@@ -133,6 +144,11 @@ class MenuItem:
     #: Longer text: a tooltip, or the body of the alert the row opens.
     detail: str = ""
     separator: bool = False
+    #: A submenu. Non-empty means this row opens a menu rather than acting.
+    children: tuple[MenuItem, ...] = ()
+    #: Data for the action - for ``apply_setting``, the ``(path, value)``
+    #: writes the choice makes. Not compared: two rows are the same row by key.
+    payload: Any = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -334,8 +350,10 @@ def warning_items(snap: Snapshot) -> List[MenuItem]:
     return items
 
 
-def build_menu(snap: Snapshot) -> List[MenuItem]:
-    """The whole menu, top to bottom. Pure function of ``snap``."""
+def build_menu(
+    snap: Snapshot, document: Mapping[str, Any] | None = None
+) -> list[MenuItem]:
+    """The whole menu, top to bottom. Pure function of ``snap`` and the keymap ``document``."""
     items: List[MenuItem] = [
         MenuItem(
             key="state",
@@ -372,23 +390,50 @@ def build_menu(snap: Snapshot) -> List[MenuItem]:
         items.extend(warnings)
 
     items.append(_separator("sep.controls"))
-    items.append(
-        _command(
-            "toggle.lighting",
-            "LED Control",
-            "toggle_lighting",
-            enabled=snap.supported,
-            checked=snap.lighting_enabled,
-            detail=(
-                "Let FreeMicro drive the pad's LEDs from agent state. Off by "
-                "default - we don't take over your pad uninvited."
-            ),
+    settings: list[MenuItem] = []
+    if document:
+        from freemicro.menubar.settings import settings_items
+
+        settings = settings_items(document, snap.lighting_enabled, snap.supported)
+    if settings:
+        items.extend(settings)
+    else:
+        items.append(
+            _command(
+                "toggle.lighting",
+                "LED Control",
+                "toggle_lighting",
+                enabled=snap.supported,
+                checked=snap.lighting_enabled,
+                detail=(
+                    "Let FreeMicro drive the pad's LEDs from agent state. Off by "
+                    "default - we don't take over your pad uninvited."
+                ),
+            )
         )
-    )
-    items.append(
-        _command("config", config_label(snap), "open_config", detail=snap.config_path)
-    )
+    items.append(_separator("sep.config"))
+    if snap.app_mode:
+        items.append(
+            _command(
+                "config", "Configure Pad…", "open_config_window",
+                detail="The full pad editor: every key, colour and profile.",
+            )
+        )
+    else:
+        items.append(
+            _command("config", config_label(snap), "open_config", detail=snap.config_path)
+        )
     items.append(_command("doctor", "Run Doctor…", "run_doctor"))
+    if snap.app_mode:
+        items.append(_separator("sep.app"))
+        items.append(
+            _command(
+                "login", "Open at Login", "toggle_login",
+                checked=bool(snap.login_item),
+            )
+        )
+        items.append(_command("restart.service", "Restart Pad Service", "restart_daemon"))
+        items.append(_command("log", "Show Log", "show_log"))
     items.append(_separator("sep.quit"))
     items.append(_command("quit", "Quit FreeMicro", "quit"))
     return items
@@ -410,11 +455,15 @@ def bar_title(snap: Snapshot) -> BarTitle:
     )
 
 
-def menu_item(items: List[MenuItem], key: str) -> Optional[MenuItem]:
-    """Find one row by key. A convenience for tests and for the Cocoa layer."""
+def menu_item(items: list[MenuItem], key: str) -> MenuItem | None:
+    """Find one row by key, searching submenus too. For tests and the Cocoa layer."""
     for item in items:
         if item.key == key:
             return item
+        if item.children:
+            found = menu_item(list(item.children), key)
+            if found is not None:
+                return found
     return None
 
 

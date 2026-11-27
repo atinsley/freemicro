@@ -74,6 +74,8 @@ of lines) and is ignored by the loader; `light` is
 | `focus_session` | - | `slot`, `project`, `fallback`, `new_terminal`, `terminal` | Raises the terminal tab running that Agent Key's project; when the key is **empty** (no live project) opens a new terminal window instead. The default on `AG00` - `AG05`; see [`AGENT-KEYS.md`](AGENT-KEYS.md) and [below](#an-empty-agent-key-opens-a-terminal). |
 | `layer` | `layer` | - | Makes the key a layer trigger: hold it for the named layer's bindings. Types nothing itself. See [Layers](#layers-hold-a-key-for-a-second-binding-set). |
 | `mouse` | - | `x`, `y`, `absolute`, `click`, `count` | Moves the pointer and/or clicks. |
+| `scroll` | `x` or `y` | - | Scrolls whatever is under the pointer, by that many pixels. `y` is down and `x` is right, so a negative `y` scrolls up. Works while a push-to-talk key is held. |
+| `sequence` | `steps` | - | Runs steps in order: `{"key": "cmd+k"}`, `{"text": "words"}` or `{"wait": 0.3}` (up to 2 seconds each). Skipped while a push-to-talk key is held, like anything else that types. |
 | `none` | - | - | Explicitly unbind an input. |
 
 `freemicro keys --list` prints this table from the live registry, so it can never

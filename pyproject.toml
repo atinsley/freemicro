@@ -92,3 +92,34 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 88
 target-version = "py39"
+
+# ---------------------------------------------------------------------------
+# FreeMicro.app (Briefcase). Build with scripts/build_app.sh; see docs/APP.md.
+# The app is named "app" so the bundle id is com.freemicro.app; its startup
+# package is the two-line shim in packaging/app, which runs freemicro.app_main.
+# ---------------------------------------------------------------------------
+[tool.briefcase]
+project_name = "FreeMicro"
+bundle = "com.freemicro"
+version = "0.5.0"
+url = "https://github.com/atinsley/freemicro"
+license.file = "LICENSE"
+author = "Eli Benveniste"
+author_email = "noreply@freemicro.invalid"
+
+[tool.briefcase.app.app]
+formal_name = "FreeMicro"
+description = "Codex Micro pad driver and settings, in the menu bar."
+icon = "packaging/icons/freemicro"
+sources = ["src/freemicro", "packaging/app"]
+requires = []
+console_app = false
+
+[tool.briefcase.app.app.macOS]
+universal_build = false
+requires = []
+
+[tool.briefcase.app.app.macOS.info]
+LSUIElement = true
+NSAppleEventsUsageDescription = "FreeMicro switches apps and sends keys for your pad's buttons."
+NSAppTransportSecurity = { NSAllowsLocalNetworking = true }

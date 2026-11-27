@@ -72,6 +72,10 @@ _imps: List[Any] = []
 #: ``void method(id self, SEL _cmd, id argument)`` - the shape of every method
 #: we install (menu action, menu delegate).
 _IMP_V_AT_ID = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+#: ``void method(id self, SEL _cmd, id a, id b)`` - Apple event handlers.
+_IMP_V_AT_ID_ID = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+)
 
 
 class NSRange(ctypes.Structure):
@@ -242,6 +246,41 @@ def nsstring(text: str) -> Any:
     )
 
 
+def pystring(value: Any) -> str:
+    """A Python ``str`` from an ``NSString *`` (``""`` for nil)."""
+    if not value:
+        return ""
+    raw = msg(value, "UTF8String", restype=ctypes.c_char_p)
+    return raw.decode("utf-8") if raw else ""
+
+
+def load_framework(name: str) -> bool:
+    """``dlopen`` a system framework (WebKit…) so its classes are registered."""
+    path = f"/System/Library/Frameworks/{name}.framework/{name}"
+    try:
+        ctypes.CDLL(path)
+    except OSError:
+        return False
+    return True
+
+
+class NSPoint(ctypes.Structure):
+    """``CGPoint``: two doubles, passed and returned by value."""
+
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class NSRect(ctypes.Structure):
+    """``CGRect``: origin then size, four doubles, passed by value."""
+
+    _fields_ = [
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("width", ctypes.c_double),
+        ("height", ctypes.c_double),
+    ]
+
+
 def nscolor(rgb: Optional[Tuple[int, int, int]]) -> Any:
     """An ``NSColor``. ``None`` gives ``secondaryLabelColor``.
 
@@ -321,9 +360,11 @@ def copy_to_clipboard(text: str) -> bool:
 def define_class(name: str, methods: Dict[str, Callable[[Any, Any, Any], None]]) -> Any:
     """Create an ``NSObject`` subclass whose selectors call Python functions.
 
-    ``methods`` maps selector names (all of shape ``v@:@``) to callables taking
-    ``(self, cmd, argument)``. Every callable is wrapped so nothing can raise
-    into Objective-C's stack.
+    ``methods`` maps selector names to callables. A one-argument selector
+    (``itemClicked:``, shape ``v@:@``) gets ``(self, cmd, argument)``; a
+    two-argument one (``handleEvent:withReplyEvent:``, ``v@:@@``) gets
+    ``(self, cmd, first, second)``. Every callable is wrapped so nothing can
+    raise into Objective-C's stack.
     """
     runtime = _runtime()
     existing = cls(name)
@@ -333,23 +374,28 @@ def define_class(name: str, methods: Dict[str, Callable[[Any, Any, Any], None]])
     if not klass:
         return None
     for selector, function in methods.items():
-        trampoline = _IMP_V_AT_ID(_guard(function))
+        if selector.count(":") == 2:
+            trampoline = _IMP_V_AT_ID_ID(_guard(function))
+            types = b"v@:@@"
+        else:
+            trampoline = _IMP_V_AT_ID(_guard(function))
+            types = b"v@:@"
         _imps.append(trampoline)
         runtime.class_addMethod(
             klass,
             sel(selector),
             ctypes.cast(trampoline, ctypes.c_void_p),
-            b"v@:@",
+            types,
         )
     runtime.objc_registerClassPair(klass)
     _classes.pop(name, None)
     return klass
 
 
-def _guard(function: Callable[[Any, Any, Any], None]):
-    def wrapper(this: Any, cmd: Any, argument: Any) -> None:
+def _guard(function: Callable[..., None]):
+    def wrapper(this: Any, cmd: Any, *arguments: Any) -> None:
         try:
-            function(this, cmd, argument)
+            function(this, cmd, *arguments)
         except Exception:  # noqa: BLE001 - see rule 3 in the module docstring
             pass
 
@@ -364,7 +410,9 @@ __all__ = [
     "STATE_ON",
     "VARIABLE_STATUS_ITEM_LENGTH",
     "CocoaUnavailable",
+    "NSPoint",
     "NSRange",
+    "NSRect",
     "Pool",
     "attributed",
     "cls",
@@ -373,9 +421,11 @@ __all__ = [
     "define_class",
     "is_available",
     "load",
+    "load_framework",
     "msg",
     "nscolor",
     "nsstring",
+    "pystring",
     "sel",
     "unavailable_reason",
 ]

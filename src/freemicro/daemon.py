@@ -735,19 +735,103 @@ def onconnect_status() -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# FreeMicro.app: one login item instead of a daemon agent
+# ---------------------------------------------------------------------------
+
+#: The app's own login item. It starts FreeMicro.app, which runs the pad service
+#: as its child - so this replaces :data:`LABEL` rather than sitting beside it.
+APP_LABEL = "com.freemicro.app"
+
+
+def build_app_plist(executable: str) -> dict[str, Any]:
+    """Start the app at login; restart it if it crashes, not when you Quit it.
+
+    ``KeepAlive: {SuccessfulExit: false}`` is the difference: Quit exits 0 and
+    launchd leaves it alone until the next login, a crash exits non-zero and is
+    brought back after :data:`THROTTLE_SECONDS`.
+    """
+    log = log_path()
+    return {
+        "Label": APP_LABEL,
+        "ProgramArguments": [executable],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": THROTTLE_SECONDS,
+        "ProcessType": "Interactive",
+        "LimitLoadToSessionType": "Aqua",
+        "StandardOutPath": str(log),
+        "StandardErrorPath": str(log),
+        "WorkingDirectory": str(Path.home()),
+    }
+
+
+def app_login_item_installed() -> bool:
+    return plist_path(APP_LABEL).exists()
+
+
+def install_app_login_item(executable: str) -> Path:
+    """Write the login item. Deliberately *not* bootstrapped now.
+
+    Loading it would make launchd start a second copy of the app that is
+    already running; the plist is picked up at the next login, which is the
+    only time it is needed.
+    """
+    path = plist_path(APP_LABEL)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps(build_app_plist(executable)))
+    return path
+
+
+def remove_app_login_item() -> bool:
+    """Delete the plist. A loaded job is left alone: booting it out would kill
+    the very app the user is clicking in, and it is gone at the next login."""
+    try:
+        plist_path(APP_LABEL).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def migrate_from_daemon_agent() -> dict[str, Any]:
+    """Retire the standalone daemon agents so the app can own the pad.
+
+    Boots out ``com.freemicro.daemon`` (and the on-connect agent), and keeps each
+    plist as ``.plist.bak`` rather than deleting it, so going back to the CLI
+    setup is a rename and a ``launchctl bootstrap``.
+    """
+    retired: list[str] = []
+    for label in (LABEL, ONCONNECT_LABEL):
+        path = plist_path(label)
+        if not path.exists():
+            continue
+        _bootout(label)
+        backup = path.with_name(path.name + ".bak")
+        try:
+            path.replace(backup)
+        except OSError:
+            continue
+        retired.append(label)
+    return {"retired": retired}
+
+
 __all__ = [
+    "APP_LABEL",
     "CODEX_MICRO_PID",
     "CODEX_MICRO_VID",
     "LABEL",
     "LOG_CAP_BYTES",
     "ONCONNECT_LABEL",
     "PadLock",
+    "app_login_item_installed",
+    "build_app_plist",
     "build_onconnect_plist",
     "build_plist",
     "conflicting_label",
     "daemon_argv",
     "describe_holder",
     "install",
+    "install_app_login_item",
     "install_on_connect",
     "is_installed",
     "is_running",
@@ -755,9 +839,11 @@ __all__ = [
     "lock_holder",
     "lock_path",
     "log_path",
+    "migrate_from_daemon_agent",
     "onconnect_status",
     "plist_path",
     "read_log",
+    "remove_app_login_item",
     "render_onconnect_plist",
     "render_plist",
     "rotate_log",

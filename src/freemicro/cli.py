@@ -1234,7 +1234,17 @@ def _open_pad(headless: bool = False):
         # in the list under its own name and is off until switched on. Sending
         # someone to restart their terminal here would be plainly wrong advice.
         from freemicro import daemon
+        from freemicro.app_main import bundle_executable
 
+        if bundle_executable():
+            print(
+                "Found a Codex Micro but macOS won't let FreeMicro open it yet.\n"
+                "  → System Settings → Privacy & Security → Input Monitoring\n"
+                "    Switch on FreeMicro.\n"
+                "  → Then choose Restart Pad Service from the FreeMicro menu.",
+                file=sys.stderr,
+            )
+            return None
         binary = daemon.daemon_argv()[0]
         print(
             "Found a Codex Micro but macOS won't let this background agent "

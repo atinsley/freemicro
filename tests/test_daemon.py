@@ -353,3 +353,46 @@ def test_onconnect_status_treats_loaded_but_idle_as_healthy(monkeypatch, tmp_pat
     assert state["pid"] is None
     assert state["vendor_id"] == 0x303A
     assert state["product_id"] == 0x8360
+
+
+# -- FreeMicro.app login item and migration ---------------------------------
+
+def _agents(monkeypatch, tmp_path):
+    from freemicro import daemon as d
+
+    monkeypatch.setattr(d, "agents_dir", lambda: tmp_path)
+    calls = []
+    monkeypatch.setattr(d, "_bootout", lambda label=d.LABEL: calls.append(label) or (0, ""))
+    return d, calls
+
+
+def test_app_plist_restarts_on_crash_only(monkeypatch, tmp_path):
+    d, _ = _agents(monkeypatch, tmp_path)
+    plist = d.build_app_plist("/Applications/FreeMicro.app/Contents/MacOS/FreeMicro")
+    assert plist["Label"] == d.APP_LABEL
+    assert plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert plist["ProgramArguments"] == ["/Applications/FreeMicro.app/Contents/MacOS/FreeMicro"]
+
+
+def test_app_login_item_round_trip(monkeypatch, tmp_path):
+    import plistlib
+
+    d, _ = _agents(monkeypatch, tmp_path)
+    assert not d.app_login_item_installed()
+    path = d.install_app_login_item("/x/FreeMicro")
+    assert d.app_login_item_installed()
+    assert plistlib.loads(path.read_bytes())["ProgramArguments"] == ["/x/FreeMicro"]
+    assert d.remove_app_login_item() is True
+    assert not d.app_login_item_installed()
+    assert d.remove_app_login_item() is False
+
+
+def test_migration_boots_out_and_keeps_a_backup(monkeypatch, tmp_path):
+    d, calls = _agents(monkeypatch, tmp_path)
+    (tmp_path / f"{d.LABEL}.plist").write_bytes(b"x")
+    result = d.migrate_from_daemon_agent()
+    assert result["retired"] == [d.LABEL]
+    assert calls == [d.LABEL]
+    assert not (tmp_path / f"{d.LABEL}.plist").exists()
+    assert (tmp_path / f"{d.LABEL}.plist.bak").read_bytes() == b"x"
+    assert d.migrate_from_daemon_agent()["retired"] == []

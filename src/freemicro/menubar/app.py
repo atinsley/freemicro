@@ -27,6 +27,7 @@ no work at all while it is closed.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import os
 import queue
 import subprocess
@@ -59,6 +60,18 @@ def _set_active(app: "MenuBarApp") -> None:
 def _dispatch_click(this: Any, cmd: Any, sender: Any) -> None:
     if _active is not None:
         _active._on_item_clicked(sender)
+
+
+def _dispatch_reopen(this: Any, cmd: Any, event: Any, reply: Any) -> None:
+    """Launching the app again while it runs: show the menu at the pointer."""
+    if _active is not None:
+        _active.request_popup()
+
+
+#: Apple event codes for "reopen application" ('aevt' / 'rapp'): what macOS
+#: sends a running app when it is launched again from Spotlight or Finder.
+_AE_CORE_CLASS = 0x61657674
+_AE_REOPEN = 0x72617070
 
 
 def _dispatch_menu_update(this: Any, cmd: Any, menu: Any) -> None:
@@ -114,15 +127,23 @@ class SingleInstance:
 class MenuBarApp:
     """One status item, its menu, and the loop that keeps them current."""
 
-    def __init__(self, poller: Optional[status.Poller] = None) -> None:
+    def __init__(
+        self,
+        poller: Optional[status.Poller] = None,
+        services: Any = None,
+    ) -> None:
         self.poller = poller or status.Poller()
+        #: Present only inside FreeMicro.app (see ``freemicro.app_main``): the
+        #: pad-service supervisor, the login item and the native config window.
+        #: ``None`` for the plain ``freemicro menubar`` beside a launchd daemon.
+        self.services = services
         self._running = False
         self._app: Any = None
         self._handler: Any = None
         self._status_item: Any = None
         self._menu: Any = None
-        #: Parallel to the menu's item tags: (key, action, detail).
-        self._targets: List[Tuple[str, str, str]] = []
+        #: Parallel to the menu's item tags: (key, action, detail, payload).
+        self._targets: List[Tuple[str, str, str, Any]] = []
         self._main_thread_work: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._last_title: Optional[Tuple[str, Any]] = None
         self._web_server: Any = None
@@ -153,6 +174,8 @@ class MenuBarApp:
     def _build_ui(self) -> None:
         msg, cls = cocoa.msg, cocoa.cls
         self._app = msg(cls("NSApplication"), "sharedApplication")
+        if self.services is not None:
+            self.services.attach(self._app)
         # Accessory: menu bar only. No Dock icon, no app menu, no window.
         msg(
             self._app,
@@ -161,6 +184,10 @@ class MenuBarApp:
             restype=ctypes.c_bool,
             argtypes=(ctypes.c_long,),
         )
+        # Finish launching *before* creating the status item. On macOS 27 an
+        # item made earlier is never placed: its window stays 0pt tall at the
+        # screen's corner, so the item exists but is nowhere to be seen.
+        msg(self._app, "finishLaunching")
 
         # The Objective-C class is created once per *process* and its methods
         # are baked in at that moment, so they route through `_active` rather
@@ -172,6 +199,7 @@ class MenuBarApp:
             {
                 "itemClicked:": _dispatch_click,
                 "menuNeedsUpdate:": _dispatch_menu_update,
+                "handleReopen:withReplyEvent:": _dispatch_reopen,
             },
         )
         self._handler = msg(msg(handler_class, "alloc"), "init")
@@ -205,7 +233,45 @@ class MenuBarApp:
 
         self._apply_title(self.poller.current)
         self._rebuild_menu()
-        msg(self._app, "finishLaunching")
+        self._listen_for_reopen()
+
+    def _listen_for_reopen(self) -> None:
+        """Route the reopen Apple event to :meth:`request_popup`.
+
+        A crowded menu bar (a notched MacBook, many status items) can leave the
+        status item unplaced - it exists but is drawn nowhere. Relaunching from
+        Spotlight then still reaches every setting.
+        """
+        msg, cls = cocoa.msg, cocoa.cls
+        manager = msg(cls("NSAppleEventManager"), "sharedAppleEventManager")
+        msg(
+            manager,
+            "setEventHandler:andSelector:forEventClass:andEventID:",
+            self._handler,
+            cocoa.sel("handleReopen:withReplyEvent:"),
+            ctypes.c_uint32(_AE_CORE_CLASS),
+            ctypes.c_uint32(_AE_REOPEN),
+            argtypes=(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32),
+        )
+
+    def request_popup(self) -> None:
+        """Show the menu at the mouse pointer, on the main thread, soon."""
+        self._on_main(self._popup_menu)
+
+    def _popup_menu(self) -> None:
+        msg, cls = cocoa.msg, cocoa.cls
+        self._rebuild_menu()
+        msg(self._app, "activateIgnoringOtherApps:", True, argtypes=(ctypes.c_bool,))
+        where = msg(cls("NSEvent"), "mouseLocation", restype=cocoa.NSPoint)
+        msg(
+            self._menu,
+            "popUpMenuPositioningItem:atLocation:inView:",
+            None,
+            where,
+            None,
+            restype=ctypes.c_bool,
+            argtypes=(ctypes.c_void_p, cocoa.NSPoint, ctypes.c_void_p),
+        )
 
     def _loop(self) -> None:
         msg, cls = cocoa.msg, cocoa.cls
@@ -309,27 +375,35 @@ class MenuBarApp:
                 argtypes=(ctypes.c_void_p,),
             )
 
-    def _rebuild_menu(self) -> None:
-        msg, cls = cocoa.msg, cocoa.cls
+    def _menu_snapshot(self) -> Snapshot:
         snap = self.poller.current
+        if self.services is None:
+            return snap
+        return dataclasses.replace(
+            snap, app_mode=True, login_item=self.services.login_item_installed()
+        )
+
+    def _rebuild_menu(self) -> None:
+        snap = self._menu_snapshot()
+        try:
+            from freemicro.menubar import settings
+
+            document, _ = settings.load_document()
+        except Exception:  # noqa: BLE001 - no keymap means no settings menus, not no menu
+            document = None
         with cocoa.Pool():
-            msg(self._menu, "removeAllItems")
+            cocoa.msg(self._menu, "removeAllItems")
             self._targets = []
-            for item in build_menu(snap):
-                if item.separator:
-                    msg(
-                        self._menu,
-                        "addItem:",
-                        msg(cls("NSMenuItem"), "separatorItem"),
-                        argtypes=(ctypes.c_void_p,),
-                    )
-                    continue
-                msg(
-                    self._menu,
-                    "addItem:",
-                    self._make_item(item),
-                    argtypes=(ctypes.c_void_p,),
-                )
+            self._fill(self._menu, build_menu(snap, document))
+
+    def _fill(self, menu: Any, items: list[MenuItem]) -> None:
+        msg, cls = cocoa.msg, cocoa.cls
+        for item in items:
+            if item.separator:
+                native = msg(cls("NSMenuItem"), "separatorItem")
+            else:
+                native = self._make_item(item)
+            msg(menu, "addItem:", native, argtypes=(ctypes.c_void_p,))
 
     def _make_item(self, item: MenuItem) -> Any:
         msg, cls = cocoa.msg, cocoa.cls
@@ -371,8 +445,20 @@ class MenuBarApp:
                 argtypes=(ctypes.c_long,),
             )
         msg(native, "setEnabled:", bool(item.enabled), argtypes=(ctypes.c_bool,))
+        if item.children:
+            submenu = msg(
+                msg(cls("NSMenu"), "alloc"),
+                "initWithTitle:",
+                cocoa.nsstring(item.label),
+                argtypes=(ctypes.c_void_p,),
+            )
+            msg(submenu, "autorelease")
+            msg(submenu, "setAutoenablesItems:", False, argtypes=(ctypes.c_bool,))
+            self._fill(submenu, list(item.children))
+            msg(native, "setSubmenu:", submenu, argtypes=(ctypes.c_void_p,))
+            return native
         if item.action:
-            self._targets.append((item.key, item.action, item.detail))
+            self._targets.append((item.key, item.action, item.detail, item.payload))
             msg(
                 native,
                 "setTag:",
@@ -394,8 +480,12 @@ class MenuBarApp:
         tag = cocoa.msg(sender, "tag", restype=ctypes.c_long)
         if not 0 <= tag < len(self._targets):
             return
-        key, action, detail = self._targets[tag]
+        key, action, detail, payload = self._targets[tag]
         handler = {
+            "apply_setting": lambda p=payload: self._apply_setting(p),
+            "open_config_window": self._open_config_window,
+            "toggle_login": self._toggle_login,
+            "show_log": self._show_log,
             "toggle_lighting": self._toggle_lighting,
             "open_config": self._open_config,
             "run_doctor": self._run_doctor,
@@ -442,8 +532,63 @@ class MenuBarApp:
             return
         # A running daemon read the config once, at startup. Nudge it, or the
         # switch would silently do nothing until the next login.
-        status.restart_pad_owner()
+        if self.services is not None:
+            self.services.restart_service()
+        else:
+            status.restart_pad_owner()
         self.poller.refresh()
+
+    def _apply_setting(self, writes: Any) -> None:
+        """Write one menu choice to the keymap. The pad service hot-reloads it."""
+        if not writes:
+            return
+
+        def work() -> None:
+            from freemicro.menubar import settings
+
+            try:
+                settings.apply_writes(writes)
+            except Exception as exc:  # noqa: BLE001
+                self._report("Could not change that setting", str(exc))
+
+        self._in_background(work)
+
+    def _open_config_window(self) -> None:
+        if self.services is None:
+            self._open_config()
+            return
+        try:
+            self.services.open_config_window()
+        except Exception as exc:  # noqa: BLE001 - fall back to the browser
+            self._report("Could not open the pad editor here", str(exc))
+            self._open_config()
+
+    def _toggle_login(self) -> None:
+        services = self.services
+        if services is None:
+            return
+        wanted = not services.login_item_installed()
+
+        def work() -> None:
+            try:
+                services.set_login_item(wanted)
+            except Exception as exc:  # noqa: BLE001
+                self._report("Could not change Open at Login", str(exc))
+
+        self._in_background(work)
+
+    def _show_log(self) -> None:
+        from freemicro import daemon
+
+        path = daemon.log_path()
+        self._in_background(
+            lambda: subprocess.run(
+                ["open", "-a", "Console", str(path)],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        )
 
     def _start_bridge(self) -> None:
         """Nothing is driving the pad. Install the daemon that always will."""
@@ -460,6 +605,9 @@ class MenuBarApp:
 
     def _restart_daemon(self) -> None:
         """Kick the daemon so it re-reads the code and the config on disk."""
+        if self.services is not None:
+            self._in_background(self.services.restart_service)
+            return
 
         def work() -> None:
             done = status.restart_pad_owner()

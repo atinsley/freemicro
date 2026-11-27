@@ -425,6 +425,8 @@ _RUNNABLE = {
     "app": {"name": "Terminal"},
     "focus_session": {"slot": 0},
     "mouse": {"click": "left"},
+    "scroll": {"y": 60},
+    "sequence": {"steps": [{"key": "cmd+k"}]},
     "none": {},
     "answer_permission": {},
     # A layer trigger is a pure modal switch: it holds no real key (the bridge

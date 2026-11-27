@@ -6,8 +6,11 @@ a character into the developer's terminal and never shells out.
 
 from __future__ import annotations
 
+import ctypes
+
 import pytest
 
+from freemicro.input import quartz
 from freemicro.input.actions import (
     MODIFIER_HOLDING_KINDS,
     MODIFIER_SAFE_KINDS,
@@ -27,7 +30,7 @@ from freemicro.input.keys import (
     applescript_for_text,
     parse_combo,
 )
-
+from freemicro.padconfig import PadConfigError, parse
 
 # ---------------------------------------------------------------------------
 # Key names
@@ -321,6 +324,126 @@ def test_mouse_action_clicks():
     backend = RecordingBackend()
     perform(Action("mouse", {"click": "left", "count": 2}), backend)
     assert backend.calls == [("click_mouse", ("left", 2))]
+
+
+ARCHIVE_STEPS = [{"key": "cmd+k"}, {"wait": 0.3}, {"text": "archive"}]
+
+
+def test_sequence_runs_its_steps_in_order():
+    backend = RecordingBackend()
+    perform(Action("sequence", {"steps": ARCHIVE_STEPS}), backend)
+    assert backend.calls == [
+        ("press_key", ("cmd+k",)),
+        ("settle", (0.3,)),
+        ("type_text", ("archive",)),
+    ]
+
+
+def test_sequence_says_what_it_does():
+    described = Action("sequence", {"steps": ARCHIVE_STEPS}).describe()
+    assert described == "press cmd+k, then type 'archive'"
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [],
+        "cmd+k",
+        ["cmd+k"],
+        [{}],
+        [{"key": "cmd+k", "text": "both"}],
+        [{"key": "not@a key!"}],
+        [{"text": ""}],
+        [{"text": 3}],
+        [{"wait": 0}],
+        [{"wait": True}],
+        [{"wait": "soon"}],
+        [{"wait": 60}],
+        [{"click": "left"}],
+    ],
+)
+def test_a_bad_sequence_is_caught_when_the_config_loads(steps):
+    with pytest.raises(ValueError):
+        validate_params("sequence", {"steps": steps})
+
+
+def test_a_sequence_needs_steps():
+    with pytest.raises(ValueError, match="steps"):
+        validate_params("sequence", {})
+
+
+def test_a_sequence_binding_loads_with_its_label():
+    pad = parse({
+        "version": 1,
+        "bindings": {
+            "ACT06": {"action": "sequence", "steps": ARCHIVE_STEPS, "label": "archive"}
+        },
+    })
+    assert pad.bindings["ACT06"].kind == "sequence"
+    assert pad.bindings["ACT06"].params["steps"] == ARCHIVE_STEPS
+
+
+def test_a_sequence_counts_as_typing_while_a_shortcut_is_held():
+    """Held Cmd and Shift would turn its keystrokes into other shortcuts."""
+    assert "sequence" not in MODIFIER_SAFE_KINDS
+
+
+def test_scroll_action_scrolls_by_pixels():
+    backend = RecordingBackend()
+    perform(Action("scroll", {"y": 60}), backend)
+    perform(Action("scroll", {"x": -30, "y": -60}), backend)
+    assert backend.calls == [("scroll", (0, 60)), ("scroll", (-30, -60))]
+
+
+@pytest.mark.parametrize(
+    "params, expected",
+    [
+        ({"y": 60}, "scroll down 60px"),
+        ({"y": -60}, "scroll up 60px"),
+        ({"x": 40, "y": -60}, "scroll up 60px, right 40px"),
+    ],
+)
+def test_scroll_action_says_what_it_does(params, expected):
+    assert Action("scroll", params).describe() == expected
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{}, {"y": 0}, {"y": "lots"}, {"y": True}, {"x": None}],
+)
+def test_scroll_action_needs_a_real_distance(params):
+    with pytest.raises(ValueError, match="scroll|pixels"):
+        validate_params("scroll", params)
+
+
+def test_a_scroll_binding_loads_and_a_bad_one_doesnt():
+    good = {"version": 1, "bindings": {"ENC_CW": {"action": "scroll", "y": 60}}}
+    assert parse(good).bindings["ENC_CW"].kind == "scroll"
+    bad = {"version": 1, "bindings": {"ENC_CW": {"action": "scroll"}}}
+    with pytest.raises(PadConfigError):
+        parse(bad)
+
+
+def test_scrolling_still_works_during_a_held_shortcut():
+    assert "scroll" in MODIFIER_SAFE_KINDS
+
+
+@pytest.mark.skipif(not quartz.is_available(), reason="needs macOS Quartz")
+@pytest.mark.parametrize(
+    "x, y, axis1, axis2", [(0, 60, -60, 0), (0, -60, 60, 0), (40, 0, 0, -40)]
+)
+def test_a_real_scroll_event_runs_the_expected_way(x, y, axis1, axis2):
+    """Built with the real framework but never posted, so nothing scrolls."""
+    point_delta_axis1, point_delta_axis2 = 96, 97
+    cg = quartz._cg
+    cg.CGEventGetIntegerValueField.restype = ctypes.c_int64
+    cg.CGEventGetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    event = quartz.scroll_event(x, y)
+    try:
+        assert cg.CGEventGetIntegerValueField(event, point_delta_axis1) == axis1
+        assert cg.CGEventGetIntegerValueField(event, point_delta_axis2) == axis2
+    finally:
+        quartz._cf.CFRelease(event)
 
 
 def test_mouse_action_can_move_and_click_together():

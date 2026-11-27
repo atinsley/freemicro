@@ -131,6 +131,58 @@ def accessibility_roundtrip() -> Tuple[bool, str]:
     return False, tail[-1] if tail else "osascript failed"
 
 
+def request_for_app() -> Tuple[Optional[bool], bool]:
+    """Ask macOS for both grants, prompting - for FreeMicro.app only.
+
+    The CLI never does this (see :func:`accessibility`). The app is different:
+    it has a name and an icon to attach a grant to, and until something
+    *requests* access, macOS does not list it in either pane at all - so there
+    is nothing for the user to switch on. Returns ``(input_monitoring,
+    accessibility)`` as they stand right after asking.
+    """
+    if not is_macos():
+        return None, False
+    lib = _iokit()
+    if lib is not None:
+        try:
+            lib.IOHIDRequestAccess.restype = ctypes.c_bool
+            lib.IOHIDRequestAccess.argtypes = [ctypes.c_uint32]
+            lib.IOHIDRequestAccess(_REQUEST_LISTEN_EVENT)
+        except (AttributeError, OSError):
+            pass
+    # Posting keystrokes is its own grant (listed under Accessibility); only
+    # this request adds the app to that list on current macOS.
+    try:
+        graphics = ctypes.CDLL(ctypes.util.find_library("CoreGraphics") or "")
+        graphics.CGRequestPostEventAccess.restype = ctypes.c_bool
+        graphics.CGRequestPostEventAccess.argtypes = []
+        graphics.CGRequestPostEventAccess()
+    except (AttributeError, OSError):
+        pass
+    try:
+        from freemicro.menubar import cocoa
+
+        path = ctypes.util.find_library("ApplicationServices")
+        services = ctypes.CDLL(path) if path else None
+        if services is not None and cocoa.is_available():
+            options = cocoa.msg(
+                cocoa.cls("NSDictionary"),
+                "dictionaryWithObject:forKey:",
+                cocoa.msg(
+                    cocoa.cls("NSNumber"), "numberWithBool:", True,
+                    argtypes=(ctypes.c_bool,),
+                ),
+                cocoa.nsstring("AXTrustedCheckOptionPrompt"),
+                argtypes=(ctypes.c_void_p, ctypes.c_void_p),
+            )
+            services.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
+            services.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+            services.AXIsProcessTrustedWithOptions(options)
+    except (AttributeError, OSError):
+        pass
+    return input_monitoring()[0], accessibility()[0]
+
+
 def host_app() -> str:
     """Best-effort name of the app the grant has to be given to.
 

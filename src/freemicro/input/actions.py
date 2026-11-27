@@ -134,6 +134,9 @@ class Backend:
     def click_mouse(self, button: str = "left", count: int = 1) -> None:
         raise NotImplementedError
 
+    def scroll(self, x: int, y: int) -> None:
+        raise NotImplementedError
+
     def release_held_keys(self) -> int:
         """Let go of anything a ``hold`` binding left physically down.
 
@@ -201,6 +204,9 @@ class RecordingBackend(Backend):
 
     def click_mouse(self, button: str = "left", count: int = 1) -> None:
         self.calls.append(("click_mouse", (button, count)))
+
+    def scroll(self, x: int, y: int) -> None:
+        self.calls.append(("scroll", (x, y)))
 
     def release_held_keys(self) -> int:
         outstanding = list(self.held)
@@ -360,6 +366,12 @@ class CGEventBackend(AppleScriptBackend):
         try:
             quartz.mouse_click(button, count)
         except (OSError, ValueError) as exc:
+            raise ActionError(str(exc)) from exc
+
+    def scroll(self, x: int, y: int) -> None:
+        try:
+            quartz.scroll(x, y)
+        except OSError as exc:
             raise ActionError(str(exc)) from exc
 
     def release_held_keys(self) -> int:
@@ -566,6 +578,78 @@ def _check_key_combo(params: Mapping[str, Any]) -> None:
 )
 def _run_key(act: Action, backend: Backend) -> None:
     backend.press_key(str(act.params["key"]))
+
+
+#: The longest one ``wait`` step may pause. Steps run on the thread reading key
+#: events, so the keys wait too.
+SEQUENCE_WAIT_MAX = 2.0
+
+
+def _sequence_step(step: Any) -> tuple[str, Any]:
+    """One step as ``("key" | "text" | "wait", value)``, or ``ValueError``."""
+    if not isinstance(step, Mapping) or len(step) != 1:
+        raise ValueError(
+            "each sequence step must be one of {\"key\": ...}, {\"text\": ...} "
+            f"or {{\"wait\": seconds}}, got {step!r}"
+        )
+    kind, value = next(iter(step.items()))
+    if kind == "key":
+        parse_combo(str(value))  # raises KeyNameError (a ValueError)
+    elif kind == "text":
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"a sequence 'text' step needs some text, got {value!r}")
+    elif kind == "wait":
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0 < value <= SEQUENCE_WAIT_MAX
+        ):
+            raise ValueError(
+                f"a sequence 'wait' must be 0-{SEQUENCE_WAIT_MAX:g} seconds, got {value!r}"
+            )
+    else:
+        raise ValueError(
+            f"unknown sequence step {kind!r}; expected key, text or wait"
+        )
+    return kind, value
+
+
+def _check_sequence(params: Mapping[str, Any]) -> None:
+    steps = params["steps"]
+    if not isinstance(steps, (list, tuple)) or not steps:
+        raise ValueError("'steps' must be a list with at least one step")
+    for step in steps:
+        _sequence_step(step)
+
+
+def _describe_sequence(act: Action) -> str:
+    parts = []
+    for step in act.params["steps"]:
+        kind, value = _sequence_step(step)
+        if kind == "key":
+            parts.append(f"press {value}")
+        elif kind == "text":
+            parts.append(f"type {value!r}")
+    return ", then ".join(parts) or "wait"
+
+
+@action(
+    "sequence",
+    summary="Run several steps in order: {\"key\": combo}, {\"text\": words} or "
+            "{\"wait\": seconds}, for apps that need a moment between them.",
+    required=("steps",),
+    describe=_describe_sequence,
+    check=_check_sequence,
+)
+def _run_sequence(act: Action, backend: Backend) -> None:
+    for step in act.params["steps"]:
+        kind, value = _sequence_step(step)
+        if kind == "key":
+            backend.press_key(str(value))
+        elif kind == "text":
+            backend.type_text(str(value))
+        else:
+            backend.settle(float(value))
 
 
 @action(
@@ -959,6 +1043,42 @@ def _run_mouse(act: Action, backend: Backend) -> None:
     button = act.params.get("click")
     if button:
         backend.click_mouse(str(button), int(act.params.get("count", 1) or 1))
+
+
+def _scroll_pixels(params: Mapping[str, Any], name: str) -> int:
+    value = params.get(name, 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"'{name}' must be a number of pixels, got {value!r}")
+    return int(value)
+
+
+def _check_scroll(params: Mapping[str, Any]) -> None:
+    if not (_scroll_pixels(params, "x") or _scroll_pixels(params, "y")):
+        raise ValueError("'scroll' needs a number of pixels in 'x' or 'y'")
+
+
+def _describe_scroll(act: Action) -> str:
+    x = _scroll_pixels(act.params, "x")
+    y = _scroll_pixels(act.params, "y")
+    parts = []
+    if y:
+        parts.append(f"{'down' if y > 0 else 'up'} {abs(y)}px")
+    if x:
+        parts.append(f"{'right' if x > 0 else 'left'} {abs(x)}px")
+    return "scroll " + ", ".join(parts)
+
+
+@action(
+    "scroll",
+    summary="Scroll whatever is under the pointer, by pixels: y is down, x is right. "
+            "Needs the CGEvent backend.",
+    optional=("x", "y"),
+    describe=_describe_scroll,
+    check=_check_scroll,
+    modifier_safe=True,
+)
+def _run_scroll(act: Action, backend: Backend) -> None:
+    backend.scroll(_scroll_pixels(act.params, "x"), _scroll_pixels(act.params, "y"))
 
 
 def _release_hold(act: Action, backend: Backend) -> None:

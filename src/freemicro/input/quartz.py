@@ -60,6 +60,7 @@ _MOUSE_EVENTS = {
 # position it lands on. See mouse_move.
 _MOUSE_DELTA_X = 96  # kCGMouseEventDeltaX
 _MOUSE_DELTA_Y = 97  # kCGMouseEventDeltaY
+_SCROLL_UNIT_PIXEL = 0  # kCGScrollEventUnitPixel
 
 _TAP_HID = 0  # kCGHIDEventTap
 _SOURCE_HID_SYSTEM = 1  # kCGEventSourceStateHIDSystemState
@@ -110,6 +111,13 @@ def _configure() -> None:
     _cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
     _cg.CGEventCreateMouseEvent.argtypes = [
         ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32,
+    ]
+    # The "2" form because the original is variadic, and ctypes has to be told
+    # about that for arm64 Macs to pass the wheel values correctly.
+    _cg.CGEventCreateScrollWheelEvent2.restype = ctypes.c_void_p
+    _cg.CGEventCreateScrollWheelEvent2.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
     ]
     _cg.CGEventSetIntegerValueField.argtypes = [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64,
@@ -413,6 +421,33 @@ def mouse_move(x: float, y: float, relative: bool = False) -> None:
         _cf.CFRelease(source)
 
 
+def scroll_event(x: int, y: int) -> Any:
+    """Build a scroll by this many pixels, with the caller to post and release it.
+
+    ``y`` is positive down the page and ``x`` positive to the right, like a mouse
+    move. The wheel's own axes run the other way. No modifier flags are set, so a
+    scroll during a held push-to-talk shortcut doesn't become Shift or Cmd + scroll.
+    """
+    assert _cg is not None and _cf is not None
+    source = _source()
+    try:
+        event = _cg.CGEventCreateScrollWheelEvent2(
+            source, _SCROLL_UNIT_PIXEL, 2, -int(y), -int(x), 0
+        )
+    finally:
+        if source:
+            _cf.CFRelease(source)
+    if not event:
+        raise OSError("CGEventCreateScrollWheelEvent2 failed")
+    _cg.CGEventSetFlags(event, 0)
+    return event
+
+
+def scroll(x: int, y: int) -> None:
+    """Scroll whatever is under the pointer."""
+    _post(scroll_event(x, y))
+
+
 def mouse_click(button: str = "left", count: int = 1) -> None:
     """Click at the pointer's current position."""
     assert _cg is not None and _cf is not None
@@ -456,6 +491,8 @@ __all__ = [
     "mouse_click",
     "mouse_move",
     "release_all",
+    "scroll",
+    "scroll_event",
     "tap_key",
     "type_text",
     "unavailable_reason",

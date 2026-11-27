@@ -90,6 +90,31 @@ The prompt stays on screen the whole time, and you can still answer it there.
 - **Failures:** if anything goes wrong the hook makes no decision, and the prompt
   stays with you. Tool input is never written to disk.
 
+## Archiving a chat from the pad
+
+The app has no archive shortcut or link, but its command palette offers
+`Archive "<this chat>"` when you search for "archive". A key can open that, and
+leave you to confirm. Add this to the `Claude` profile, here on FAST:
+
+```json
+"ACT06": {
+  "action": "sequence",
+  "steps": [{"key": "cmd+k"}, {"wait": 0.3}, {"text": "archive"}],
+  "label": "archive this chat - press CODEX or the dial to confirm"
+}
+```
+
+The palette shows which chat it will archive, and Return (CODEX or the dial press)
+confirms. Esc (REJ) backs out. The confirmation also covers the palette failing to
+open, because "archive" is then only typed into the prompt box, not sent.
+
+To archive in one press, add `{"wait": 0.4}, {"key": "return"}` to the steps. That
+gives up both protections: you don't see the chat's name first, and if the palette
+doesn't open, "archive" is sent to Claude as a message.
+
+A palette entry can change with an app update, and `freemicro doctor` doesn't check
+this one. Before pressing Return, make sure the top row still says Archive.
+
 ## Other keycaps
 
 If you swap caps, these have documented desktop shortcuts: `TERM` (`` Ctrl+` ``),
